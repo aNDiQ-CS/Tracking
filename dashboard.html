@@ -1,0 +1,212 @@
+"""Драйверы сервоприводов pan/tilt.
+
+Три бэкенда:
+    gpio    — РЕКОМЕНДУЕМЫЙ. Прямой PWM через gpiozero/lgpio на Pi 5.
+              Используется чип RP1, поддерживается официально только lgpio.
+              Подключайте сервы к пинам аппаратного PWM: GPIO 12, 13, 18, 19.
+    serial  — команды через UART к Arduino-мосту. Формат: "P<угол>T<угол>\\n".
+    dummy   — только логирует. Для отладки без подключённых серв.
+
+ПИТАНИЕ СЕРВ: только от ОТДЕЛЬНОГО БП 5 В / 2 А, не от Pi. Общая земля
+с Pi обязательна. Иначе при старте сервы Pi уйдёт в under-voltage и
+перезагрузится.
+"""
+from __future__ import annotations
+
+import logging
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ServoLimits:
+    pan_min: float
+    pan_max: float
+    tilt_min: float
+    tilt_max: float
+    pan_center: float
+    tilt_center: float
+
+    def clamp_pan(self, deg: float) -> float:
+        return max(self.pan_min, min(self.pan_max, deg))
+
+    def clamp_tilt(self, deg: float) -> float:
+        return max(self.tilt_min, min(self.tilt_max, deg))
+
+
+class PanTiltDriver(ABC):
+    def __init__(self, limits: ServoLimits) -> None:
+        self.limits = limits
+        self._pan = limits.pan_center
+        self._tilt = limits.tilt_center
+
+    @property
+    def pan(self) -> float:
+        return self._pan
+
+    @property
+    def tilt(self) -> float:
+        return self._tilt
+
+    @abstractmethod
+    def _write(self, pan_deg: float, tilt_deg: float) -> None: ...
+
+    def move_to(self, pan_deg: float, tilt_deg: float) -> None:
+        pan_deg = self.limits.clamp_pan(pan_deg)
+        tilt_deg = self.limits.clamp_tilt(tilt_deg)
+        self._pan, self._tilt = pan_deg, tilt_deg
+        self._write(pan_deg, tilt_deg)
+
+    def center(self) -> None:
+        self.move_to(self.limits.pan_center, self.limits.tilt_center)
+
+    def close(self) -> None:
+        pass
+
+
+# --------------------------- GPIO hardware-PWM -------------------------------
+
+class GPIOServoDriver(PanTiltDriver):
+    """Прямой PWM через gpiozero.AngularServo с бэкендом lgpio.
+
+    На Pi 5 это единственный рабочий способ управления GPIO для серв
+    из Python без внешних плат: новый чип RP1 поддерживается официально
+    только через lgpio. RPi.GPIO работает с ним плохо, pigpio — не везде.
+    """
+
+    def __init__(
+        self,
+        limits: ServoLimits,
+        pan_gpio: int,
+        tilt_gpio: int,
+        min_pulse_ms: float = 0.5,
+        max_pulse_ms: float = 2.5,
+    ) -> None:
+        super().__init__(limits)
+        try:
+            from gpiozero import AngularServo, Device
+            from gpiozero.pins.lgpio import LGPIOFactory
+        except ImportError as e:
+            raise RuntimeError(
+                "gpiozero/lgpio не установлены.\n"
+                "Установка: pip install gpiozero lgpio\n"
+                "Также нужна системная liblgpio: bash scripts/install_lgpio.sh"
+            ) from e
+
+        try:
+            Device.pin_factory = LGPIOFactory()
+        except Exception as e:
+            raise RuntimeError(
+                f"Не удалось инициализировать LGPIOFactory: {e}\n"
+                f"Проверьте: системная liblgpio установлена (scripts/install_lgpio.sh),\n"
+                f"и в venv стоит python-пакет lgpio."
+            ) from e
+
+        try:
+            self._pan_servo = AngularServo(
+                pan_gpio, min_angle=0, max_angle=180,
+                min_pulse_width=min_pulse_ms / 1000,
+                max_pulse_width=max_pulse_ms / 1000,
+                initial_angle=limits.pan_center,
+            )
+            self._tilt_servo = AngularServo(
+                tilt_gpio, min_angle=0, max_angle=180,
+                min_pulse_width=min_pulse_ms / 1000,
+                max_pulse_width=max_pulse_ms / 1000,
+                initial_angle=limits.tilt_center,
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"Не удалось открыть GPIO для серв (pan={pan_gpio}, tilt={tilt_gpio}): {e}\n"
+                f"Проверьте:\n"
+                f"  - выбраны пины с аппаратным PWM: GPIO 12, 13, 18, 19;\n"
+                f"  - пользователь в группе gpio: groups $USER;\n"
+                f"  - эти пины не заняты другим процессом."
+            ) from e
+
+        log.info("GPIOServoDriver запущен: pan=GPIO%d, tilt=GPIO%d",
+                 pan_gpio, tilt_gpio)
+
+    def _write(self, pan_deg: float, tilt_deg: float) -> None:
+        self._pan_servo.angle = pan_deg
+        self._tilt_servo.angle = tilt_deg
+
+    def close(self) -> None:
+        for servo, name in ((self._pan_servo, "pan"), (self._tilt_servo, "tilt")):
+            try:
+                servo.detach()
+            except Exception:
+                log.exception("Не удалось освободить серву %s", name)
+
+
+# --------------------------- Serial → Arduino --------------------------------
+
+class SerialServoDriver(PanTiltDriver):
+    """Команды через UART к Arduino-мосту. Формат: 'P<угол>T<угол>\\n'."""
+
+    def __init__(self, limits: ServoLimits, port: str, baud: int) -> None:
+        super().__init__(limits)
+        try:
+            import serial
+        except ImportError as e:
+            raise RuntimeError("pyserial не установлен. pip install pyserial") from e
+        try:
+            self._ser = serial.Serial(port, baud, timeout=0.1)
+        except Exception as e:
+            raise RuntimeError(
+                f"Не смог открыть {port} @ {baud}: {e}\n"
+                f"Проверьте подключение Arduino и группу dialout."
+            ) from e
+
+    def _write(self, pan_deg: float, tilt_deg: float) -> None:
+        cmd = f"P{int(pan_deg)}T{int(tilt_deg)}\n".encode()
+        try:
+            self._ser.write(cmd)
+        except Exception:
+            log.exception("Ошибка записи в Serial")
+
+    def close(self) -> None:
+        try:
+            self._ser.close()
+        except Exception:
+            pass
+
+
+# --------------------------- Dummy для отладки -------------------------------
+
+class DummyServoDriver(PanTiltDriver):
+    def _write(self, pan_deg: float, tilt_deg: float) -> None:
+        log.debug("Dummy servo → pan=%.1f° tilt=%.1f°", pan_deg, tilt_deg)
+
+
+# --------------------------- Фабрика -----------------------------------------
+
+def build_servo_driver(cfg) -> PanTiltDriver:
+    limits = ServoLimits(
+        pan_min=cfg.servo.pan_min, pan_max=cfg.servo.pan_max,
+        tilt_min=cfg.servo.tilt_min, tilt_max=cfg.servo.tilt_max,
+        pan_center=cfg.servo.pan_center, tilt_center=cfg.servo.tilt_center,
+    )
+    drv = cfg.servo.driver
+    if drv == "gpio":
+        return GPIOServoDriver(
+            limits=limits,
+            pan_gpio=cfg.servo.pan_gpio,
+            tilt_gpio=cfg.servo.tilt_gpio,
+            min_pulse_ms=getattr(cfg.servo, "min_pulse_ms", 0.5),
+            max_pulse_ms=getattr(cfg.servo, "max_pulse_ms", 2.5),
+        )
+    if drv == "serial":
+        return SerialServoDriver(
+            limits=limits,
+            port=cfg.servo.serial_port,
+            baud=cfg.servo.serial_baud,
+        )
+    if drv == "dummy":
+        return DummyServoDriver(limits)
+    raise ValueError(
+        f"Неизвестный драйвер серв: {drv!r}. "
+        f"Допустимые значения: gpio, serial, dummy."
+    )

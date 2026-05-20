@@ -1,0 +1,185 @@
+"""Голосовое управление через Vosk (офлайн, русский).
+
+Перед стартом потока проверяет, есть ли в системе input-устройство.
+Если нет — пишет одну строку WARNING и не стартует. Остальная система
+работает как обычно.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from sirius_tracker.core.events import Events, bus
+
+log = logging.getLogger(__name__)
+
+
+INTENTS: dict[str, list[str]] = {
+    "slide_next":    ["следующий слайд", "дальше", "вперёд", "вперед"],
+    "slide_prev":    ["предыдущий слайд", "назад", "обратно"],
+    "record_start":  ["начать запись", "запись", "старт", "поехали"],
+    "record_stop":   ["остановить запись", "стоп запись", "стоп"],
+    "camera_center": ["центрируй", "по центру", "центр"],
+    "camera_follow": ["следи за мной", "следи", "веди"],
+    "camera_pause":  ["стой", "замри", "не двигайся"],
+    "help":          ["помощь", "подсказка", "что ты умеешь"],
+}
+
+
+@dataclass
+class VoiceCommand:
+    text: str
+    intent: str | None
+
+
+def parse_intent(text: str) -> str | None:
+    text_low = text.lower().strip()
+    if not text_low:
+        return None
+    # Ищем самое ДЛИННОЕ совпадение по фразе, чтобы 'остановить запись'
+    # побеждало более короткое 'запись'.
+    best_intent: str | None = None
+    best_len = 0
+    for intent, phrases in INTENTS.items():
+        for phrase in phrases:
+            if phrase in text_low and len(phrase) > best_len:
+                best_intent = intent
+                best_len = len(phrase)
+    return best_intent
+
+
+class VoiceAssistant:
+    def __init__(self, cfg) -> None:
+        self._cfg = cfg
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._q: queue.Queue = queue.Queue()
+        self._model_path = Path(cfg.voice.model_path)
+        self._sample_rate = int(cfg.voice.sample_rate)
+        self._wake_word = (cfg.voice.wake_word or "").lower().strip()
+        self._cmd_window = float(cfg.voice.command_window)
+        self._open_until = 0.0
+
+    def start(self) -> None:
+        if not self._cfg.voice.enabled:
+            log.info("Голосовая подсистема отключена в конфиге")
+            return
+        if not self._model_path.exists():
+            log.error("Модель Vosk не найдена: %s", self._model_path)
+            bus.publish(Events.ERROR, {
+                "source": "voice",
+                "message": f"Модель Vosk не найдена: {self._model_path}",
+            })
+            return
+
+        # Защита от отсутствия микрофона
+        try:
+            import sounddevice as sd
+            devices = sd.query_devices()
+            has_input = any(d.get("max_input_channels", 0) > 0 for d in devices)
+            if not has_input:
+                log.warning(
+                    "В системе нет устройств аудио-ввода. "
+                    "Голосовые команды отключены."
+                )
+                return
+        except ImportError:
+            log.warning("sounddevice не установлен, голос отключён")
+            return
+        except Exception as e:
+            log.warning("Не смог опросить аудио-устройства (%s). Голос отключён.", e)
+            return
+
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._loop, name="VoiceThread", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _audio_callback(self, indata, frames, time_info, status) -> None:
+        if status:
+            log.debug("sounddevice status: %s", status)
+        self._q.put(bytes(indata))
+
+    def _loop(self) -> None:
+        try:
+            import sounddevice as sd
+            from vosk import KaldiRecognizer, Model, SetLogLevel
+        except ImportError as e:
+            log.error("Vosk или sounddevice не установлены: %s", e)
+            return
+        SetLogLevel(-1)
+        log.info("Загружаю модель Vosk: %s", self._model_path)
+        model = Model(str(self._model_path))
+        vocab = set()
+        for phrases in INTENTS.values():
+            for p in phrases:
+                vocab.update(p.split())
+        if self._wake_word:
+            vocab.update(self._wake_word.split())
+        vocab_json = json.dumps(list(vocab) + ["[unk]"], ensure_ascii=False)
+        rec = KaldiRecognizer(model, self._sample_rate, vocab_json)
+        rec.SetWords(True)
+        try:
+            with sd.RawInputStream(
+                samplerate=self._sample_rate, blocksize=8000,
+                dtype="int16", channels=1, callback=self._audio_callback,
+            ):
+                log.info("Микрофон открыт, слушаю...")
+                while self._running:
+                    try:
+                        data = self._q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    if rec.AcceptWaveform(data):
+                        result = json.loads(rec.Result())
+                        text = (result.get("text") or "").strip()
+                        if text:
+                            self._handle_text(text, partial=False)
+                    else:
+                        partial = json.loads(rec.PartialResult())
+                        text = (partial.get("partial") or "").strip()
+                        if text:
+                            bus.publish(Events.VOICE_PARTIAL, {"text": text})
+        except Exception as e:
+            log.warning(
+                "Голосовая подсистема остановлена: %s. "
+                "Остальные функции работают.", e,
+            )
+            bus.publish(Events.ERROR, {
+                "source": "voice", "message": f"Mic error: {e}",
+            })
+
+    def _handle_text(self, text: str, partial: bool) -> None:
+        log.debug("ASR: %s", text)
+        now = time.time()
+        if self._wake_word:
+            if self._wake_word in text.lower():
+                self._open_until = now + self._cmd_window
+                log.info("Wake-word услышан, жду команду %.1f сек", self._cmd_window)
+                remainder = text.lower().split(self._wake_word, 1)[1].strip()
+                if remainder:
+                    self._dispatch(remainder)
+                return
+            if now > self._open_until:
+                return
+        self._dispatch(text)
+
+    def _dispatch(self, text: str) -> None:
+        intent = parse_intent(text)
+        if intent is None:
+            return
+        bus.publish(Events.VOICE_COMMAND, {
+            "text": text, "intent": intent, "ts": time.time(),
+        })
+        log.info("Голосовая команда: %s → %s", text, intent)
